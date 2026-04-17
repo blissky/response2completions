@@ -1,4 +1,4 @@
-# astrbot_plugin_response_bridge
+# response2completions
 
 一个基于 Cloudflare Workers 的协议转换代理，用于把只提供 OpenAI Responses API 风格接口的上游服务，适配为前端常用的 OpenAI Chat Completions 接口。
 
@@ -37,11 +37,3 @@
 - `POST /v1/chat/completions` 才会做协议转换
 - `POST /v1/responses` 是直通，不做格式改写
 - 如果上游地址误配为 Worker 自己，会触发递归代理保护
-
-## 发布前检查
-
-1. 确认 `worker.js` 已存在并包含最新桥接逻辑。
-2. 填好 `CONFIG` 中的上游地址、密钥和模型列表。
-3. 部署后分别验证 `/v1/responses`、`/v1/chat/completions`、`/v1/models`。
-
-如果仓库中暂时缺少 `worker.js`，请先从本地 IDE 缓冲区或会话导出记录恢复主文件，再上传到 GitHub。
