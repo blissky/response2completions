@@ -1,4 +1,4 @@
-﻿# response2completions
+# response2completions
 
 一个基于 Cloudflare Workers 的协议转换代理，用于把只提供 OpenAI Responses API 风格接口的上游服务，适配为前端常用的 OpenAI Chat Completions 接口。
 
