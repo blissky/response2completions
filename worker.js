@@ -1,4 +1,4 @@
-const CORS_HEADERS = {
+﻿const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "*",
@@ -17,12 +17,38 @@ const SSE_HEADERS = {
   ...CORS_HEADERS,
 };
 
+const UPSTREAM_HEADER_BLACKLIST = [
+  "host",
+  "content-length",
+  "connection",
+  "origin",
+  "referer",
+  "cookie",
+  "cf-connecting-ip",
+  "cf-ipcountry",
+  "cf-ray",
+  "cf-visitor",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "sec-fetch-site",
+  "sec-fetch-mode",
+  "sec-fetch-dest",
+  "sec-fetch-user",
+  "sec-ch-ua",
+  "sec-ch-ua-mobile",
+  "sec-ch-ua-platform",
+];
+
 const CONFIG = {
-  // Edit this block directly. This version does not use Cloudflare env vars.
-  UPSTREAM_BASE_URL: "https://cf.cpass.cc/v1",
-  RESPONSES_API_URL: "",
-  UPSTREAM_RESPONSES_URL: "",
-  UPSTREAM_API_KEY: "",
+  // Edit this block directly. All routes must include an upstream id prefix.
+  // /1/v1/chat/completions -> UPSTREAM_BASE_URL_1
+  // /1/v1/responses -> UPSTREAM_BASE_URL_1
+  // /1/v1/models -> UPSTREAM_BASE_URL_1
+  // /2/v1/chat/completions -> UPSTREAM_BASE_URL_2
+  UPSTREAM_BASE_URL_1: "https://cf.cpass.cc/v1",
+  UPSTREAM_BASE_URL_2: "https://cf.mnapi.com/v1",
+  UPSTREAM_BASE_URL_3: "",
   SUPPORTED_MODELS: [],
   MODEL_LIST: "",
   DEFAULT_MODEL: "",
@@ -42,18 +68,19 @@ export default {
 
     const url = new URL(request.url);
     const pathname = normalizePathname(url.pathname);
-
     try {
-      if (isResponsesPath(pathname)) {
-        return proxyRequestToUpstream(request, `${pathname}${url.search}`);
+      const routeContext = resolveRouteContext(pathname);
+
+      if (isResponsesPath(routeContext.pathname)) {
+        return proxyRequestToUpstream(request, routeContext.upstreamId, `${routeContext.pathname}${url.search}`);
       }
 
-      if (isModelsPath(pathname)) {
-        return handleModelsRequest(request, pathname, url.search);
+      if (isModelsPath(routeContext.pathname)) {
+        return handleModelsRequest(request, routeContext.upstreamId, routeContext.pathname, url.search);
       }
 
-      if (pathname === CHAT_COMPLETIONS_PATH) {
-        return handleChatCompletions(request);
+      if (routeContext.pathname === CHAT_COMPLETIONS_PATH) {
+        return handleChatCompletions(request, routeContext.upstreamId);
       }
 
       return jsonError(404, `Unsupported path: ${pathname}`);
@@ -71,18 +98,21 @@ class HttpError extends Error {
   }
 }
 
-async function handleChatCompletions(request) {
+async function handleChatCompletions(request, upstreamId) {
   if (request.method !== "POST") {
     return jsonError(405, "Only POST is supported for /v1/chat/completions.");
   }
 
   const chatRequest = await parseJsonRequest(request);
   const responsesRequest = buildResponsesRequest(chatRequest);
-  const upstreamUrl = buildUpstreamUrl(RESPONSES_PATH);
+  const upstreamUrl = buildUpstreamUrl(upstreamId, RESPONSES_PATH);
   assertNotRecursiveProxy(request.url, upstreamUrl);
   const upstreamResponse = await fetch(upstreamUrl, {
     method: "POST",
-    headers: buildForwardHeaders(request, { contentType: "application/json" }),
+    headers: buildForwardHeaders(request, {
+      contentType: "application/json",
+      accept: chatRequest.stream ? "text/event-stream" : "application/json",
+    }),
     body: JSON.stringify(responsesRequest),
   });
 
@@ -104,12 +134,12 @@ async function handleChatCompletions(request) {
   );
 }
 
-async function handleModelsRequest(request, pathname, search) {
-  const upstreamUrl = buildUpstreamUrl(`${pathname}${search}`);
+async function handleModelsRequest(request, upstreamId, pathname, search) {
+  const upstreamUrl = buildUpstreamUrl(upstreamId, `${pathname}${search}`);
   assertNotRecursiveProxy(request.url, upstreamUrl);
   const upstreamResponse = await fetch(upstreamUrl, {
     method: request.method,
-    headers: buildForwardHeaders(request),
+    headers: buildForwardHeaders(request, { accept: "application/json" }),
   });
 
   if (upstreamResponse.ok) {
@@ -117,7 +147,7 @@ async function handleModelsRequest(request, pathname, search) {
   }
 
   if (request.method === "GET" && FALLBACK_MODEL_STATUS_CODES.has(upstreamResponse.status)) {
-    const fallbackResponse = buildFallbackModelsResponse(pathname);
+    const fallbackResponse = buildFallbackModelsResponse(upstreamId, pathname);
     if (fallbackResponse) {
       return fallbackResponse;
     }
@@ -126,8 +156,8 @@ async function handleModelsRequest(request, pathname, search) {
   return withCorsHeaders(upstreamResponse);
 }
 
-async function proxyRequestToUpstream(request, pathWithSearch) {
-  const upstreamUrl = buildUpstreamUrl(pathWithSearch);
+async function proxyRequestToUpstream(request, upstreamId, pathWithSearch) {
+  const upstreamUrl = buildUpstreamUrl(upstreamId, pathWithSearch);
   assertNotRecursiveProxy(request.url, upstreamUrl);
   const init = {
     method: request.method,
@@ -815,10 +845,12 @@ function mapUsage(usage) {
 
 function buildForwardHeaders(request, options = {}) {
   const headers = new Headers(request.headers);
-  headers.delete("host");
-  headers.delete("Host");
-  headers.delete("content-length");
-  headers.delete("Content-Length");
+
+  for (const headerName of UPSTREAM_HEADER_BLACKLIST) {
+    headers.delete(headerName);
+    headers.delete(headerName.toUpperCase());
+    headers.delete(headerName.replace(/(^|-)([a-z])/g, (_match, prefix, char) => `${prefix}${char.toUpperCase()}`));
+  }
 
   const authorization = getAuthorizationHeader(request);
   if (authorization) {
@@ -831,27 +863,26 @@ function buildForwardHeaders(request, options = {}) {
     headers.set("Content-Type", options.contentType);
   }
 
+  if (options.accept) {
+    headers.set("Accept", options.accept);
+  }
+
+  if (!headers.has("User-Agent")) {
+    headers.set("User-Agent", "response2completions-worker/1.0");
+  }
+
   return headers;
 }
 
 function getAuthorizationHeader(request) {
-  const configuredApiKey = getConfiguredValue("UPSTREAM_API_KEY");
-  if (typeof configuredApiKey === "string" && configuredApiKey) {
-    return configuredApiKey.startsWith("Bearer ")
-      ? configuredApiKey
-      : `Bearer ${configuredApiKey}`;
-  }
-
   return request.headers.get("Authorization");
 }
 
-function getUpstreamApiBase() {
-  const configured = getConfiguredValue("UPSTREAM_BASE_URL")
-    || getConfiguredValue("RESPONSES_API_URL")
-    || getConfiguredValue("UPSTREAM_RESPONSES_URL");
+function getUpstreamApiBase(upstreamId) {
+  const configured = getConfiguredValue("UPSTREAM_BASE_URL", upstreamId);
 
   if (!configured) {
-    return "https://api.openai.com/v1";
+    throw new HttpError(404, `Unknown upstream id: ${upstreamId}`);
   }
 
   const trimmed = configured.replace(/\/+$/, "");
@@ -878,8 +909,8 @@ function getUpstreamApiBase() {
   return `${trimmed}/v1`;
 }
 
-function buildUpstreamUrl(pathWithSearch) {
-  const base = getUpstreamApiBase();
+function buildUpstreamUrl(upstreamId, pathWithSearch) {
+  const base = getUpstreamApiBase(upstreamId);
   let normalizedPath = pathWithSearch.startsWith("/") ? pathWithSearch : `/${pathWithSearch}`;
 
   if (base.endsWith("/v1") && normalizedPath.startsWith("/v1/")) {
@@ -896,7 +927,7 @@ function assertNotRecursiveProxy(requestUrl, upstreamUrl) {
   if (requestTarget.origin === upstreamTarget.origin) {
     throw new HttpError(
       500,
-      "Upstream URL points to this Worker itself. Set `UPSTREAM_BASE_URL` to the third-party API host, not this Worker URL."
+      "Upstream URL points to this Worker itself. Set `UPSTREAM_BASE_URL_1/2/...` to the third-party API host, not this Worker URL."
     );
   }
 }
@@ -1239,8 +1270,8 @@ function buildStreamChunk(meta, delta, finishReason, includeUsage) {
   };
 }
 
-function buildFallbackModelsResponse(pathname) {
-  const models = parseSupportedModels();
+function buildFallbackModelsResponse(upstreamId, pathname) {
+  const models = parseSupportedModels(upstreamId);
   if (models.length === 0) {
     return null;
   }
@@ -1249,7 +1280,7 @@ function buildFallbackModelsResponse(pathname) {
     return new Response(
       JSON.stringify({
         object: "list",
-        data: models.map((model) => toModelObject(model)),
+        data: models.map((model) => toModelObject(model, upstreamId)),
       }),
       {
         status: 200,
@@ -1264,16 +1295,16 @@ function buildFallbackModelsResponse(pathname) {
     return jsonError(404, `The model '${requestedModelId}' does not exist.`);
   }
 
-  return new Response(JSON.stringify(toModelObject(matchedModel)), {
+  return new Response(JSON.stringify(toModelObject(matchedModel, upstreamId)), {
     status: 200,
     headers: JSON_HEADERS,
   });
 }
 
-function parseSupportedModels() {
-  const configured = getConfiguredValue("SUPPORTED_MODELS")
-    || getConfiguredValue("MODEL_LIST")
-    || getConfiguredValue("DEFAULT_MODEL");
+function parseSupportedModels(upstreamId) {
+  const configured = getConfiguredValue("SUPPORTED_MODELS", upstreamId)
+    || getConfiguredValue("MODEL_LIST", upstreamId)
+    || getConfiguredValue("DEFAULT_MODEL", upstreamId);
 
   if (!configured) {
     return [];
@@ -1307,8 +1338,8 @@ function parseSupportedModels() {
     .filter(Boolean);
 }
 
-function toModelObject(model) {
-  const modelOwner = getConfiguredValue("MODEL_OWNER") || "response-bridge";
+function toModelObject(model, upstreamId) {
+  const modelOwner = getConfiguredValue("MODEL_OWNER", upstreamId) || "response-bridge";
 
   if (typeof model === "string") {
     return {
@@ -1351,7 +1382,44 @@ function normalizePathname(pathname) {
   return pathname;
 }
 
-function getConfiguredValue(key) {
+function resolveRouteContext(pathname) {
+  const upstreamMatch = pathname.match(/^\/(\d+)(\/.*)?$/);
+  if (!upstreamMatch) {
+    throw new HttpError(404, "Unsupported path. Use /{upstreamId}/v1/chat/completions, /{upstreamId}/v1/responses, or /{upstreamId}/v1/models.");
+  }
+
+  const upstreamId = upstreamMatch[1];
+  if (!hasConfiguredUpstream(upstreamId)) {
+    throw new HttpError(404, `Unknown upstream id: ${upstreamId}`);
+  }
+
+  return {
+    upstreamId,
+    pathname: normalizePathname(upstreamMatch[2] || "/"),
+  };
+}
+
+function hasConfiguredUpstream(upstreamId) {
+  return Boolean(getScopedConfiguredValue("UPSTREAM_BASE_URL", upstreamId));
+}
+
+function getScopedConfiguredValue(key, upstreamId) {
+  const scopedValue = CONFIG[`${key}_${upstreamId}`];
+  if (Array.isArray(scopedValue)) {
+    return scopedValue.length > 0 ? scopedValue : undefined;
+  }
+
+  return scopedValue != null && scopedValue !== "" ? scopedValue : undefined;
+}
+
+function getConfiguredValue(key, upstreamId) {
+  if (upstreamId != null) {
+    const scopedValue = getScopedConfiguredValue(key, upstreamId);
+    if (scopedValue !== undefined) {
+      return scopedValue;
+    }
+  }
+
   const localValue = CONFIG[key];
   if (Array.isArray(localValue)) {
     return localValue.length > 0 ? localValue : undefined;
@@ -1394,3 +1462,7 @@ function stringifyContent(content) {
     return String(content);
   }
 }
+
+
+
+
